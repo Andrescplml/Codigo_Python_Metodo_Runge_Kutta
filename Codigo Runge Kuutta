@@ -1,0 +1,497 @@
+import numpy as np
+import matplotlib.pyplot as plt
+
+
+# ============================================================
+# RKDG 1D para:
+#   dc/dt + v dc/dx = -lambda c + s(x,t)
+#
+# Base modal de Legendre sobre cada elemento:
+#   p = 0  -> DG de orden espacial 1
+#   p = 1  -> DG de orden espacial 2
+#   p = 2  -> DG de orden espacial 3
+#
+# Tiempo: SSP-RK3
+# Frontera periódica
+# ============================================================
+
+
+# ------------------------------------------------------------
+# Utilidades matemáticas
+# ------------------------------------------------------------
+def legendre_polys_and_derivs(p, xi):
+    """
+    Devuelve valores de P_k(xi) y dP_k/dxi, k=0..p
+    usando fórmulas explícitas hasta p=2.
+    """
+    if p > 2:
+        raise ValueError("Este ejemplo soporta p <= 2.")
+
+    xi = np.asarray(xi)
+
+    if p == 0:
+        phi = np.vstack([np.ones_like(xi)])
+        dphi = np.vstack([np.zeros_like(xi)])
+    elif p == 1:
+        phi = np.vstack([
+            np.ones_like(xi),   # P0
+            xi                  # P1
+        ])
+        dphi = np.vstack([
+            np.zeros_like(xi),
+            np.ones_like(xi)
+        ])
+    else:  # p == 2
+        phi = np.vstack([
+            np.ones_like(xi),                 # P0
+            xi,                              # P1
+            0.5 * (3 * xi**2 - 1)            # P2
+        ])
+        dphi = np.vstack([
+            np.zeros_like(xi),
+            np.ones_like(xi),
+            3 * xi
+        ])
+    return phi, dphi
+
+
+def gauss_legendre(nq):
+    """
+    Puntos y pesos de Gauss-Legendre en [-1,1].
+    """
+    return np.polynomial.legendre.leggauss(nq)
+
+
+def project_function_to_dg(func, x_edges, p):
+    """
+    Proyecta una función func(x) sobre la base DG modal de Legendre
+    elemento a elemento.
+    """
+    ne = len(x_edges) - 1
+    nq = max(4, p + 3)
+    xi_q, w_q = gauss_legendre(nq)
+    phi_q, _ = legendre_polys_and_derivs(p, xi_q)
+
+    u = np.zeros((ne, p + 1))
+
+    for j in range(ne):
+        xl = x_edges[j]
+        xr = x_edges[j + 1]
+        xc = 0.5 * (xl + xr)
+        dx = xr - xl
+
+        xq = xc + 0.5 * dx * xi_q
+        fq = func(xq)
+
+        # Masa diagonal para Legendre sin normalizar:
+        # ∫_{-1}^1 P_k P_k dxi = 2/(2k+1)
+        for k in range(p + 1):
+            num = np.sum(w_q * fq * phi_q[k]) * (dx / 2.0)
+            den = (dx / 2.0) * (2.0 / (2 * k + 1))
+            u[j, k] = num / den
+
+    return u
+
+
+def reconstruct_cell_values(u, x_edges, p, npp=20):
+    """
+    Reconstruye la solución DG en muchos puntos por elemento.
+    """
+    ne = u.shape[0]
+    xi = np.linspace(-1, 1, npp)
+    phi, _ = legendre_polys_and_derivs(p, xi)
+
+    xs = []
+    cs = []
+
+    for j in range(ne):
+        xl = x_edges[j]
+        xr = x_edges[j + 1]
+        xc = 0.5 * (xl + xr)
+        dx = xr - xl
+
+        xloc = xc + 0.5 * dx * xi
+        cloc = np.zeros_like(xi)
+        for k in range(p + 1):
+            cloc += u[j, k] * phi[k]
+
+        xs.append(xloc)
+        cs.append(cloc)
+
+    return np.concatenate(xs), np.concatenate(cs)
+
+
+def dg_left_right_states(u, p):
+    """
+    Evalúa la solución en xi=-1 y xi=+1 para cada elemento.
+    """
+    xi_lr = np.array([-1.0, 1.0])
+    phi_lr, _ = legendre_polys_and_derivs(p, xi_lr)
+
+    ne = u.shape[0]
+    uL = np.zeros(ne)
+    uR = np.zeros(ne)
+
+    for j in range(ne):
+        uL[j] = np.dot(u[j], phi_lr[:, 0])
+        uR[j] = np.dot(u[j], phi_lr[:, 1])
+
+    return uL, uR
+
+
+# ------------------------------------------------------------
+# Clase RKDG 1D
+# ------------------------------------------------------------
+class RKDG1D:
+    def __init__(self, x0, x1, ne, p, velocity):
+        self.x0 = x0
+        self.x1 = x1
+        self.ne = ne
+        self.p = p
+        self.v = velocity
+
+        self.x_edges = np.linspace(x0, x1, ne + 1)
+        self.dx = (x1 - x0) / ne
+
+        # Cuadratura
+        self.nq = max(4, p + 3)
+        self.xi_q, self.w_q = gauss_legendre(self.nq)
+        self.phi_q, self.dphi_q = legendre_polys_and_derivs(p, self.xi_q)
+
+        # Matriz masa diagonal en referencia
+        self.M_ref = np.array([2.0 / (2 * k + 1) for k in range(p + 1)])
+        self.M_phys = 0.5 * self.dx * self.M_ref
+
+        # Matriz de rigidez:
+        # S_lk = ∫ P_k dP_l/dxi dxi
+        self.S = np.zeros((p + 1, p + 1))
+        for l in range(p + 1):
+            for k in range(p + 1):
+                self.S[l, k] = np.sum(self.w_q * self.phi_q[k] * self.dphi_q[l])
+
+        # Valores de base en extremos
+        xi_lr = np.array([-1.0, 1.0])
+        self.phi_lr, _ = legendre_polys_and_derivs(p, xi_lr)
+
+    def rhs(self, u, lam, source_func, t):
+        """
+        RHS del sistema semidiscreto:
+            M du/dt = v*S*u - F - lam*M*u + Source
+        """
+        ne = self.ne
+        p = self.p
+        v = self.v
+
+        du = np.zeros_like(u)
+
+        # Estados en extremos por elemento
+        uL, uR = dg_left_right_states(u, p)
+
+        # Flujo numérico en interfaces (periódico)
+        # Para interfaz j+1/2: interior izquierdo = uR[j], interior derecho = uL[j+1]
+        flux = np.zeros(ne)  # flux[j] = interfaz entre j y j+1
+        alpha = abs(v)
+
+        for j in range(ne):
+            jp = (j + 1) % ne
+            u_minus = uR[j]
+            u_plus = uL[jp]
+            # Rusanov / upwind
+            flux[j] = 0.5 * (v * u_minus + v * u_plus) - 0.5 * alpha * (u_plus - u_minus)
+
+        # Término fuente proyectado
+        source_proj = np.zeros_like(u)
+        for j in range(ne):
+            xl = self.x_edges[j]
+            xr = self.x_edges[j + 1]
+            xc = 0.5 * (xl + xr)
+            dx = xr - xl
+            xq = xc + 0.5 * dx * self.xi_q
+            sq = source_func(xq, t)
+
+            for l in range(p + 1):
+                source_proj[j, l] = np.sum(self.w_q * sq * self.phi_q[l]) * (dx / 2.0)
+
+        # Ensamble local
+        for j in range(ne):
+            jm = (j - 1) % ne
+
+            # Término volumétrico: v*S*u
+            vol = v * (self.S @ u[j])
+
+            # Término de flujo de borde:
+            # F_l = fhat_{j+1/2} * phi_l(+1) - fhat_{j-1/2} * phi_l(-1)
+            F = np.zeros(p + 1)
+            for l in range(p + 1):
+                phi_m = self.phi_lr[l, 0]  # xi=-1
+                phi_p = self.phi_lr[l, 1]  # xi=+1
+                F[l] = flux[j] * phi_p - flux[jm] * phi_m
+
+            rhs_local = vol - F - lam * self.M_phys * u[j] + source_proj[j]
+            du[j] = rhs_local / self.M_phys
+
+        return du
+
+    def step_ssprk3(self, u, dt, lam, source_func, t):
+        """
+        SSP-RK3
+        """
+        k1 = self.rhs(u, lam, source_func, t)
+        u1 = u + dt * k1
+
+        k2 = self.rhs(u1, lam, source_func, t + dt)
+        u2 = 0.75 * u + 0.25 * (u1 + dt * k2)
+
+        k3 = self.rhs(u2, lam, source_func, t + 0.5 * dt)
+        unew = (1.0 / 3.0) * u + (2.0 / 3.0) * (u2 + dt * k3)
+
+        return unew
+
+
+# ------------------------------------------------------------
+# Caso 1: verificación con advección lineal
+# parecido a Fig. 3 del artículo
+# ------------------------------------------------------------
+def run_linear_advection_demo():
+    x0, x1 = 0.0, 2.0
+    v = 1.0
+    t_end = 2.0
+
+    # Mantener aproximadamente mismos grados de libertad
+    cases = [
+        {"p": 0, "ne": 18, "label": "First-order scheme"},
+        {"p": 1, "ne": 9,  "label": "Second-order scheme"},
+        {"p": 2, "ne": 6,  "label": "Third-order scheme"},
+    ]
+
+    fig, ax = plt.subplots(figsize=(8, 5), constrained_layout=True)
+
+    x_exact = np.linspace(x0, x1, 1000, endpoint=False)
+    y_exact = np.sin(np.pi * (x_exact - v * t_end))
+    ax.plot(x_exact, y_exact, label="Exact solution", linewidth=2)
+
+    for case in cases:
+        p = case["p"]
+        ne = case["ne"]
+
+        solver = RKDG1D(x0, x1, ne, p, v)
+
+        def ic(x):
+            return np.sin(np.pi * x)
+
+        def src(x, t):
+            return np.zeros_like(x)
+
+        u = project_function_to_dg(ic, solver.x_edges, p)
+
+        cfl = 0.12 if p == 2 else 0.18
+        dt = cfl * solver.dx / abs(v)
+        nsteps = int(np.ceil(t_end / dt))
+        dt = t_end / nsteps
+
+        t = 0.0
+        for _ in range(nsteps):
+            u = solver.step_ssprk3(u, dt, lam=0.0, source_func=src, t=t)
+            t += dt
+
+        xr, cr = reconstruct_cell_values(u, solver.x_edges, p, npp=40)
+        ax.plot(xr, cr, label=case["label"])
+
+    ax.set_title("Linear advection: numerical vs exact solution")
+    ax.set_xlabel("x")
+    ax.set_ylabel("solution")
+    ax.legend()
+    ax.grid(True)
+    plt.show()
+
+
+# ------------------------------------------------------------
+# Caso 2: DNP startup / coastdown
+# parecido a Fig. 6, 7, 9 del artículo
+# ------------------------------------------------------------
+def core_source_profile(x, core_start, core_end, amp):
+    """
+    Fuente axial tipo coseno/seno dentro del núcleo.
+    """
+    s = np.zeros_like(x)
+
+    mask = (x >= core_start) & (x <= core_end)
+    if np.any(mask):
+        xi = (x[mask] - core_start) / (core_end - core_start)
+        # perfil suave tipo seno
+        prof = np.sin(np.pi * xi)
+        prof = prof / (np.mean(prof) + 1e-14)
+        s[mask] = amp * prof
+    return s
+
+
+def simulate_dnp_groups(flow_mode="startup", poly_order=2):
+    """
+    Simula los 6 grupos de DNP en un lazo periódico.
+    poly_order = 0,1,2 -> orden espacial 1,2,3
+    """
+    # Dominio "lazo primario"
+    x0, x1 = 0.0, 44.0
+    ne = 44
+    solver = RKDG1D(x0, x1, ne, poly_order, velocity=0.0)
+
+    # Regiones aproximadas basadas en la descripción del paper:
+    # 1-10 core, 15-24 HX, 25-34 piping, 35-44 downcomer
+    core_start = 0.0
+    core_end = 10.0
+
+    lambdas = np.array([0.0124, 0.0305, 0.111, 0.301, 1.14, 3.01])
+    beta_i = np.array([22.3, 145.7, 130.7, 262.8, 76.6, 28.0]) * 1e-5
+    Lambda_n = 2.4e-4
+    power = 1.0
+
+    # Fuente para cada grupo
+    def source_group(x, t, i):
+        amp = (beta_i[i] / Lambda_n) * power
+        return core_source_profile(x, core_start, core_end, amp)
+
+    # Velocidad según transitorio
+    def velocity_of_time(t):
+        if flow_mode == "startup":
+            # de 0 a 1 en 10 s
+            if t < 10.0:
+                return 0.1 * t
+            return 1.0
+        elif flow_mode == "coastdown":
+            # de 1 a 0 en 20 s
+            if t < 20.0:
+                return max(1.0 - t / 20.0, 0.0)
+            return 0.0
+        else:
+            return 1.0
+
+    # Inicialización: DNP solo en el núcleo
+    U = []
+    for i in range(6):
+        def ic(x, i=i):
+            s = source_group(x, 0.0, i)
+            return s / (lambdas[i] + 1e-14)
+
+        U.append(project_function_to_dg(ic, solver.x_edges, poly_order))
+    U = np.array(U)  # shape: (6, ne, p+1)
+
+    # Mallado para guardar mapas
+    save_times = np.linspace(0.0, 50.0, 101)
+    maps = np.zeros((6, len(save_times), ne))
+    reactivity = np.zeros(len(save_times))
+
+    # Máscara del núcleo en elementos
+    x_centers = 0.5 * (solver.x_edges[:-1] + solver.x_edges[1:])
+    core_mask = (x_centers >= core_start) & (x_centers <= core_end)
+
+    t = 0.0
+    isave = 0
+
+    while isave < len(save_times):
+        target_t = save_times[isave]
+
+        # Avanzar hasta target_t
+        while t < target_t - 1e-12:
+            solver.v = velocity_of_time(t)
+            vmax = max(abs(solver.v), 1e-8)
+            cfl = 0.08 if poly_order == 2 else 0.15
+            dt = min(cfl * solver.dx / vmax, target_t - t)
+
+            for i in range(6):
+                def src(x, tau, i=i):
+                    return source_group(x, tau, i)
+
+                U[i] = solver.step_ssprk3(U[i], dt, lambdas[i], src, t)
+
+            t += dt
+
+        # Guardar promedios por elemento
+        for i in range(6):
+            maps[i, isave, :] = U[i, :, 0]  # modo medio como "promedio celda"
+
+        # Reactividad simplificada inspirada en Eq. (26)
+        # r ~ beta - (Lambda/p) sum_i lambda_i c_i
+        c_core_avg = np.array([
+            np.mean(U[i, core_mask, 0]) for i in range(6)
+        ])
+        reactivity[isave] = np.sum(beta_i) - Lambda_n * np.sum(lambdas * c_core_avg) / max(power, 1e-12)
+
+        isave += 1
+
+    return {
+        "x_centers": x_centers,
+        "times": save_times,
+        "maps": maps,
+        "reactivity": reactivity,
+        "flow_mode": flow_mode,
+        "order_label": {0: "First-order", 1: "Second-order", 2: "Third-order"}[poly_order]
+    }
+
+
+def plot_dnp_contours(result, normalize_each_group=True):
+    """
+    Grafica 6 mapas espaciotemporales como en las figuras del paper.
+    """
+    times = result["times"]
+    x = result["x_centers"]
+    maps = result["maps"]
+
+    fig, axes = plt.subplots(
+        2, 3,
+        figsize=(14, 8),
+        sharex=True,
+        sharey=True,
+        constrained_layout=True
+    )
+    axes = axes.ravel()
+
+    im = None
+    for i in range(6):
+        data = maps[i].copy().T  # x vs t
+        if normalize_each_group:
+            m = np.max(data)
+            if m > 0:
+                data = data / m
+
+        im = axes[i].contourf(times, x, data, levels=30, cmap="jet")
+        axes[i].set_title(f"Group {i+1}")
+        axes[i].set_xlabel("time / s")
+        axes[i].set_ylabel("Relative position in primary loop")
+
+    fig.suptitle(f"{result['flow_mode'].capitalize()} - {result['order_label']}")
+    cbar = fig.colorbar(im, ax=axes, shrink=0.9)
+    cbar.set_label("Relative concentration")
+    plt.show()
+
+
+def plot_reactivity(result):
+    fig, ax = plt.subplots(figsize=(7, 4), constrained_layout=True)
+    ax.plot(result["times"], result["reactivity"], linewidth=2)
+    ax.set_title(f"Reactivity trend - {result['flow_mode']} - {result['order_label']}")
+    ax.set_xlabel("Time / s")
+    ax.set_ylabel("Relative reactivity")
+    ax.grid(True)
+    plt.show()
+
+
+# ------------------------------------------------------------
+# Programa principal
+# ------------------------------------------------------------
+if __name__ == "__main__":
+    # 1) Figura tipo verificación Fig. 3
+    run_linear_advection_demo()
+
+    # 2) Startup con primer orden
+    res_start_1 = simulate_dnp_groups(flow_mode="startup", poly_order=0)
+    plot_dnp_contours(res_start_1, normalize_each_group=True)
+    plot_reactivity(res_start_1)
+
+    # 3) Startup con tercer orden
+    res_start_3 = simulate_dnp_groups(flow_mode="startup", poly_order=2)
+    plot_dnp_contours(res_start_3, normalize_each_group=True)
+    plot_reactivity(res_start_3)
+
+    # 4) Coastdown con tercer orden
+    res_coast_3 = simulate_dnp_groups(flow_mode="coastdown", poly_order=2)
+    plot_dnp_contours(res_coast_3, normalize_each_group=True)
+    plot_reactivity(res_coast_3)
